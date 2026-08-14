@@ -1,116 +1,16 @@
-import os, time, hmac, json, re, secrets
+import os, time, hmac, json, re, secrets, shutil
 from pathlib import Path
 import gradio as gr
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import PlainTextResponse, Response
 
 PASSWORD = os.environ.get("PASSWORD", "")
-WORKER_TOKEN = os.environ.get("WORKER_TOKEN", "")
 QUEUE = Path("/tmp/printqueue")
 QUEUE.mkdir(parents=True, exist_ok=True)
 ALLOWED = {".pdf", ".jpg", ".jpeg", ".png"}
 MAX_BYTES = 40 * 1024 * 1024
 JOB_RE = re.compile(r"^[0-9]+_[a-f0-9]+$")
 
-app = FastAPI()
 
-
-# ---------- worker API (the home phone polls these) ----------
-def worker_ok(token):
-    return bool(WORKER_TOKEN) and hmac.compare_digest(token or "", WORKER_TOKEN)
-
-@app.get("/api/next")
-def api_next(token: str = ""):
-    if not worker_ok(token):
-        raise HTTPException(403)
-    metas = sorted(QUEUE.glob("*.json"))
-    if not metas:
-        return {"job": None}
-    return json.loads(metas[0].read_text())
-
-@app.get("/api/file/{job}")
-def api_file(job: str, token: str = ""):
-    if not worker_ok(token):
-        raise HTTPException(403)
-    if not JOB_RE.match(job):
-        raise HTTPException(400)
-    p = QUEUE / f"{job}.data"
-    if not p.exists():
-        raise HTTPException(404)
-    return Response(p.read_bytes(), media_type="application/octet-stream")
-
-@app.post("/api/done/{job}")
-def api_done(job: str, token: str = ""):
-    if not worker_ok(token):
-        raise HTTPException(403)
-    if not JOB_RE.match(job):
-        raise HTTPException(400)
-    for suf in (".json", ".data"):
-        p = QUEUE / f"{job}{suf}"
-        if p.exists():
-            p.unlink()
-    return {"ok": True}
-
-
-# ---------- worker script download (phone fetches this) ----------
-WORKER_CODE = r'''import os, time, json, tempfile, subprocess, urllib.request, urllib.parse
-from pathlib import Path
-
-URL = Path(os.path.expanduser("~/.worker_url")).read_text().strip().rstrip("/")
-TOKEN = Path(os.path.expanduser("~/.worker_token")).read_text().strip()
-PRINTER = os.environ.get("PRINTER", "home")
-Q = urllib.parse.quote(TOKEN)
-attempts = {}
-
-def get(path):
-    with urllib.request.urlopen(urllib.request.Request(URL + path), timeout=30) as r:
-        return r.read()
-
-def post(path):
-    with urllib.request.urlopen(urllib.request.Request(URL + path, method="POST"), timeout=30) as r:
-        return r.read()
-
-print("worker started. polling:", URL)
-while True:
-    try:
-        j = json.loads(get("/api/next?token=" + Q))
-        job = j.get("job")
-        if not job:
-            time.sleep(8); continue
-        ext = j.get("ext", ""); copies = str(j.get("copies", "1")); mono = j.get("mono")
-        blob = get("/api/file/%s?token=%s" % (job, Q))
-        tmp = os.path.join(tempfile.gettempdir(), "job_%s%s" % (job, ext))
-        with open(tmp, "wb") as f:
-            f.write(blob)
-        cmd = ["lp", "-d", PRINTER, "-n", copies]
-        if mono:
-            cmd += ["-o", "print-color-mode=monochrome"]
-        cmd.append(tmp)
-        r = subprocess.run(cmd, capture_output=True, text=True)
-        ok = r.returncode == 0
-        print("job", job, "->", "OK" if ok else "FAIL", (r.stdout + r.stderr).strip())
-        try:
-            os.remove(tmp)
-        except Exception:
-            pass
-        n = attempts.get(job, 0) + 1
-        attempts[job] = n
-        if ok or n >= 3:
-            post("/api/done/%s?token=%s" % (job, Q))
-            attempts.pop(job, None)
-        else:
-            time.sleep(4)
-    except Exception as e:
-        print("error:", e)
-        time.sleep(8)
-'''
-
-@app.get("/worker.py", response_class=PlainTextResponse)
-def worker_py():
-    return WORKER_CODE
-
-
-# ---------- Gradio UI (password-gated) ----------
+# ---------- human upload ----------
 def submit(path, copies, mono):
     if not path:
         return "❌ 파일을 선택하세요."
@@ -132,6 +32,31 @@ def submit(path, copies, mono):
     return f"✅ 보냈어요: {os.path.basename(path)} ({c}장). 집 프린터에서 곧 나와요."
 
 
+# ---------- worker API (called by the home phone via gradio_client) ----------
+def worker_next():
+    metas = sorted(QUEUE.glob("*.json"))
+    if not metas:
+        return "", None
+    meta = json.loads(metas[0].read_text())
+    src = QUEUE / f"{meta['job']}.data"
+    if not src.exists():
+        metas[0].unlink(missing_ok=True)
+        return "", None
+    out = f"/tmp/out_{meta['job']}{meta['ext']}"
+    shutil.copy(src, out)
+    return json.dumps(meta), out
+
+
+def worker_done(job):
+    if not JOB_RE.match(job or ""):
+        return "bad"
+    for suf in (".json", ".data"):
+        p = QUEUE / f"{job}{suf}"
+        if p.exists():
+            p.unlink()
+    return "ok"
+
+
 with gr.Blocks(title="집 프린터") as demo:
     gr.Markdown("# 🖨️ 집 프린터\nPDF · 사진(JPG/PNG)을 올리고 인쇄하세요.\n\n한글/워드 파일은 **PDF로 저장해서** 올려주세요.")
     file_in = gr.File(label="파일 선택", file_types=[".pdf", ".jpg", ".jpeg", ".png"], type="filepath")
@@ -142,13 +67,21 @@ with gr.Blocks(title="집 프린터") as demo:
     out = gr.Markdown()
     btn.click(submit, [file_in, copies_in, mono_in], out)
 
+    # hidden endpoints for the phone worker (not shown to humans)
+    wn_meta = gr.Textbox(visible=False)
+    wn_file = gr.File(visible=False)
+    wn_btn = gr.Button(visible=False)
+    wn_btn.click(worker_next, [], [wn_meta, wn_file], api_name="worker_next")
+
+    wd_in = gr.Textbox(visible=False)
+    wd_out = gr.Textbox(visible=False)
+    wd_btn = gr.Button(visible=False)
+    wd_btn.click(worker_done, [wd_in], [wd_out], api_name="worker_done")
+
 
 def check_auth(username, password):
     return bool(PASSWORD) and hmac.compare_digest(password or "", PASSWORD)
 
 
-app = gr.mount_gradio_app(app, demo, path="/", auth=check_auth)
-
 if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", 7860)))
+    demo.launch(auth=check_auth)
