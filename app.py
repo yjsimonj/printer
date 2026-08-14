@@ -1,12 +1,11 @@
-import os, time, hmac, base64, hashlib, json, re, secrets, html
+import os, time, hmac, json, re, secrets
 from pathlib import Path
-from fastapi import FastAPI, Request, UploadFile, File, Form, HTTPException
-from fastapi.responses import HTMLResponse, RedirectResponse, PlainTextResponse, Response
+import gradio as gr
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import PlainTextResponse, Response
 
 PASSWORD = os.environ.get("PASSWORD", "")
 WORKER_TOKEN = os.environ.get("WORKER_TOKEN", "")
-SECRET = os.environ.get("SECRET_KEY") or hashlib.sha256((PASSWORD + "|" + WORKER_TOKEN).encode()).hexdigest()
-
 QUEUE = Path("/tmp/printqueue")
 QUEUE.mkdir(parents=True, exist_ok=True)
 ALLOWED = {".pdf", ".jpg", ".jpeg", ".png"}
@@ -14,121 +13,12 @@ MAX_BYTES = 40 * 1024 * 1024
 JOB_RE = re.compile(r"^[0-9]+_[a-f0-9]+$")
 
 app = FastAPI()
-_fails = {}
 
 
-# ---------- auth helpers ----------
-def _sign(msg): return hmac.new(SECRET.encode(), msg.encode(), hashlib.sha256).hexdigest()
-
-def make_cookie():
-    msg = str(int(time.time()))
-    return base64.urlsafe_b64encode(f"{msg}.{_sign(msg)}".encode()).decode()
-
-def valid_cookie(c):
-    try:
-        raw = base64.urlsafe_b64decode(c.encode()).decode()
-        msg, sig = raw.rsplit(".", 1)
-        return hmac.compare_digest(sig, _sign(msg)) and (time.time() - int(msg) < 30 * 86400)
-    except Exception:
-        return False
-
-def authed(request): return valid_cookie(request.cookies.get("auth", ""))
-
-def client_ip(request):
-    xff = request.headers.get("x-forwarded-for", "")
-    if xff:
-        return xff.split(",")[0].strip()
-    return request.client.host if request.client else "?"
-
-def blocked(a):
-    n, t = _fails.get(a, (0, 0))
-    return n >= 6 and (time.time() - t) < 300
-
-def note_fail(a):
-    n, t = _fails.get(a, (0, 0))
-    if time.time() - t > 300:
-        n = 0
-    _fails[a] = (n + 1, time.time())
-
+# ---------- worker API (the home phone polls these) ----------
 def worker_ok(token):
     return bool(WORKER_TOKEN) and hmac.compare_digest(token or "", WORKER_TOKEN)
 
-
-# ---------- pages ----------
-CSS = ("body{font-family:system-ui,sans-serif;max-width:480px;margin:0 auto;padding:24px;"
-       "background:#0f172a;color:#e2e8f0}input,button{font-size:18px;padding:12px;width:100%;"
-       "box-sizing:border-box;margin:8px 0;border-radius:10px;border:1px solid #334155;"
-       "background:#1e293b;color:#e2e8f0}button{background:#2563eb;border:none;font-weight:700}"
-       "h1{font-size:22px}.hint{color:#94a3b8;font-size:14px}.ok{color:#22c55e}.err{color:#f87171}"
-       "label{font-size:15px;display:block;margin-top:8px}.row{display:flex;align-items:center;gap:8px}"
-       ".row input{width:auto;margin:0}a{color:#93c5fd}")
-
-def page(body, status=200):
-    return HTMLResponse(
-        "<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>"
-        f"<title>집 프린터</title><style>{CSS}</style>{body}", status_code=status)
-
-def esc(s): return html.escape(s or "")
-
-def qcount(): return len(list(QUEUE.glob("*.json")))
-
-LOGIN = ("<h1>🖨️ 집 프린터</h1><form method=post action=/login>"
-         "<input type=password name=pw placeholder=비밀번호 autofocus><button>들어가기</button></form>")
-
-def upload_page(msg=""):
-    return (f"<h1>🖨️ 파일 인쇄</h1>{msg}"
-            "<form method=post action=/print enctype=multipart/form-data>"
-            "<input type=file name=file accept='.pdf,.jpg,.jpeg,.png' required>"
-            "<label>매수</label><input type=number name=copies value=1 min=1 max=20>"
-            "<label class=row><input type=checkbox name=mono> 흑백으로 인쇄</label>"
-            "<button>인쇄 보내기</button></form>"
-            "<p class=hint>PDF · 사진(JPG/PNG)만 됩니다. 한글/워드는 PDF로 저장해서 올려주세요.</p>"
-            f"<p class=hint>대기 중 인쇄: {qcount()}건 · <a href='/logout'>로그아웃</a></p>")
-
-
-@app.get("/", response_class=HTMLResponse)
-def home(request: Request):
-    if not authed(request):
-        return page(LOGIN)
-    return page(upload_page())
-
-@app.post("/login")
-def login(request: Request, pw: str = Form("")):
-    a = client_ip(request)
-    if blocked(a):
-        return page("<h1 class=err>잠시 후 다시</h1><p>로그인 시도가 많아요. 5분 뒤 다시 시도하세요.</p>", 429)
-    if PASSWORD and hmac.compare_digest(pw, PASSWORD):
-        r = RedirectResponse("/", status_code=303)
-        r.set_cookie("auth", make_cookie(), max_age=30 * 86400, httponly=True, samesite="lax", secure=True)
-        return r
-    note_fail(a)
-    return page("<h1 class=err>비밀번호 틀림</h1><a href='/'>다시</a>", 401)
-
-@app.get("/logout")
-def logout():
-    r = RedirectResponse("/", status_code=303)
-    r.delete_cookie("auth")
-    return r
-
-@app.post("/print", response_class=HTMLResponse)
-async def do_print(request: Request, file: UploadFile = File(...), copies: str = Form("1"), mono: str = Form(None)):
-    if not authed(request):
-        return RedirectResponse("/", status_code=303)
-    ext = os.path.splitext(file.filename or "")[1].lower()
-    if ext not in ALLOWED:
-        return page(upload_page(f"<p class=err>{esc(ext) or '이'} 형식은 안 돼요. PDF나 사진으로 올려주세요.</p>"))
-    data = await file.read()
-    if len(data) > MAX_BYTES:
-        return page(upload_page("<p class=err>파일이 너무 커요 (40MB 이하).</p>"))
-    c = copies if copies.isdigit() and 1 <= int(copies) <= 20 else "1"
-    job = f"{int(time.time())}_{secrets.token_hex(4)}"
-    (QUEUE / f"{job}.data").write_bytes(data)
-    meta = {"job": job, "filename": file.filename, "ext": ext, "copies": c, "mono": bool(mono)}
-    (QUEUE / f"{job}.json").write_text(json.dumps(meta))
-    return page(upload_page(f"<p class=ok>✅ 보냈어요: {esc(file.filename)} ({c}장). 집 프린터에서 곧 나와요.</p>"))
-
-
-# ---------- worker API (phone polls these) ----------
 @app.get("/api/next")
 def api_next(token: str = ""):
     if not worker_ok(token):
@@ -162,7 +52,7 @@ def api_done(job: str, token: str = ""):
     return {"ok": True}
 
 
-# ---------- worker script download ----------
+# ---------- worker script download (phone fetches this) ----------
 WORKER_CODE = r'''import os, time, json, tempfile, subprocess, urllib.request, urllib.parse
 from pathlib import Path
 
@@ -218,3 +108,47 @@ while True:
 @app.get("/worker.py", response_class=PlainTextResponse)
 def worker_py():
     return WORKER_CODE
+
+
+# ---------- Gradio UI (password-gated) ----------
+def submit(path, copies, mono):
+    if not path:
+        return "❌ 파일을 선택하세요."
+    ext = os.path.splitext(path)[1].lower()
+    if ext not in ALLOWED:
+        return f"❌ {ext or '이'} 형식은 안 돼요. PDF·사진(JPG/PNG)만 됩니다."
+    data = Path(path).read_bytes()
+    if len(data) > MAX_BYTES:
+        return "❌ 파일이 너무 커요 (40MB 이하)."
+    try:
+        c = int(copies)
+    except Exception:
+        c = 1
+    c = str(c) if 1 <= c <= 20 else "1"
+    job = f"{int(time.time())}_{secrets.token_hex(4)}"
+    (QUEUE / f"{job}.data").write_bytes(data)
+    (QUEUE / f"{job}.json").write_text(json.dumps(
+        {"job": job, "filename": os.path.basename(path), "ext": ext, "copies": c, "mono": bool(mono)}))
+    return f"✅ 보냈어요: {os.path.basename(path)} ({c}장). 집 프린터에서 곧 나와요."
+
+
+with gr.Blocks(title="집 프린터") as demo:
+    gr.Markdown("# 🖨️ 집 프린터\nPDF · 사진(JPG/PNG)을 올리고 인쇄하세요.\n\n한글/워드 파일은 **PDF로 저장해서** 올려주세요.")
+    file_in = gr.File(label="파일 선택", file_types=[".pdf", ".jpg", ".jpeg", ".png"], type="filepath")
+    with gr.Row():
+        copies_in = gr.Number(label="매수", value=1, precision=0, minimum=1, maximum=20)
+        mono_in = gr.Checkbox(label="흑백으로 인쇄", value=False)
+    btn = gr.Button("인쇄 보내기", variant="primary")
+    out = gr.Markdown()
+    btn.click(submit, [file_in, copies_in, mono_in], out)
+
+
+def check_auth(username, password):
+    return bool(PASSWORD) and hmac.compare_digest(password or "", PASSWORD)
+
+
+app = gr.mount_gradio_app(app, demo, path="/", auth=check_auth)
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", 7860)))
